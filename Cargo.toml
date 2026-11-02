@@ -21,7 +21,16 @@ path = "src/main.rs"
 # result back. An *example* rather than a `[[bin]]`, because an example may use
 # dev-dependencies — which is exactly where the in-process test mint lives. That
 # keeps the test mint out of every shipped artifact, and `required-features` keeps
-# the driver itself out of a plain `cargo build`/`cargo test`.
+# driver itself out of a plain `cargo build`/`cargo test`.
+
+# The local signer sidecar: holds the channel key, speaks the v1 UNIX-socket
+# protocol in `src/spilman/sidecar.rs`. A separate [[bin]] so the router image can
+# ship it (or not) independently of the HTTP module, and so it has no dependency on
+# the router's config/identity/wallet startup path.
+[[bin]]
+name = "spilman-signer-sidecar"
+path = "src/bin/spilman_signer_sidecar.rs"
+
 [[example]]
 name = "spilman-payer"
 path = "examples/spilman_payer.rs"

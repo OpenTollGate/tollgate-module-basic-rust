@@ -41,6 +41,8 @@ pub mod payment_units;
 pub mod pricing;
 pub mod rail;
 pub mod registration;
+/// The local signer sidecar protocol. See `sidecar` for the trust boundary.
+pub mod sidecar;
 
 use async_trait::async_trait;
 
