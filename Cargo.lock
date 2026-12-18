@@ -2927,8 +2927,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 [[package]]
 name = "ur"
 version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28bccbac381852c37efd0217ce8c96742e5cf22f6dbb2a4f0f51418c7f3ab980"
+source = "git+https://github.com/dspicher/ur-rs.git?rev=fcbb85df53b2949502bdfef6e3d4cf7c439cfce4#fcbb85df53b2949502bdfef6e3d4cf7c439cfce4"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "crc",
