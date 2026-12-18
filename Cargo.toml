@@ -70,3 +70,14 @@ strip = true
 opt-level = "z"
 lto = true
 codegen-units = 1
+
+# `ur` from the `master` of dspicher/ur-rs, by a patch of the registry crate. The
+# decoder of 0.5.2 takes the numbers a part declares and allocates in proportion,
+# with no bound: one QR frame of 111 characters asks for 34 GB (dspicher/ur-rs#262).
+# The bound is in the `master` of dspicher/ur-rs since 2026-12-17, as `fcbb85df`
+# (0.5.2 plus that one commit), and in no release: 0.5.2 is the latest on crates.io.
+# Pinned to the commit for now. When a release on crates.io has
+# `ur::fountain::Limits`, this block goes and `ur` comes from crates.io again. The
+# record of the sites and the way out: Amperstrand/ops#84.
+[patch.crates-io]
+ur = { git = "https://github.com/dspicher/ur-rs.git", rev = "fcbb85df53b2949502bdfef6e3d4cf7c439cfce4" }
