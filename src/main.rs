@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use tollgate_module_basic_rust::{
-    cli, config, http, identity, payment_journal, session, tracing_setup, wallet,
+    cli, config, http, identity, mining, payment_journal, session, tracing_setup, wallet,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -186,6 +186,66 @@ async fn main() {
             http::routes::quote::MintQuoteRegistry::new(),
         )),
     });
+
+    // Opt-in mining tariff / ehash settlement. Disabled by default; a config
+    // error or unreachable sidecar logs and leaves the base TollGate running.
+    let (mining_backend, mining_credit_rx) = if state.config.mining.enabled {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<mining::CreditGrant>();
+        let deps = mining::MiningDeps {
+            credit_sink: Arc::new(mining::ChannelCreditSink { tx }),
+            token_sink: None,
+            resolver: Arc::new(mining::default_mac_resolver),
+        };
+        match mining::Backend::start(state.config.mining.clone(), deps).await {
+            Ok(backend) => {
+                tracing::info!(
+                    backend = %state.config.mining.backend,
+                    port = state.config.mining.listen_port,
+                    "mining backend started"
+                );
+                (Some(backend), Some(rx))
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "mining backend not started; continuing without mining");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    if let Some(mut rx) = mining_credit_rx {
+        let credit_state = state.clone();
+        tokio::spawn(async move {
+            while let Some(grant) = rx.recv().await {
+                let metric = if credit_state.config.metric == "milliseconds" {
+                    "milliseconds"
+                } else {
+                    "bytes"
+                };
+                let amount = if metric == "milliseconds" {
+                    grant.millis
+                } else {
+                    grant.bytes
+                };
+                if amount == 0 {
+                    continue;
+                }
+                {
+                    let mut sessions = credit_state.sessions.lock().await;
+                    sessions.grant_additive(&grant.mac, amount, metric, 3600);
+                }
+                match tollgate_module_basic_rust::metering::open_gate(&grant.mac).await {
+                    tollgate_module_basic_rust::metering::GateOutcome::Opened => {
+                        tracing::info!(mac = %grant.mac, amount, metric, "mining credit granted and gate opened");
+                    }
+                    other => {
+                        tracing::warn!(mac = %grant.mac, outcome = ?other, "mining credit granted but gate open failed");
+                    }
+                }
+            }
+        });
+    }
 
     // Start HTTP server + CLI socket
     let http_state = state.clone();
@@ -665,6 +725,9 @@ async fn main() {
 
     http_handle.abort();
     cli_handle.abort();
+    if let Some(backend) = &mining_backend {
+        backend.stop().await;
+    }
     tracing::info!("shutdown complete");
 }
 
