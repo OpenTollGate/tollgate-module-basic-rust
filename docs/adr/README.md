@@ -17,6 +17,7 @@ reasoning is the point.
 | [0005](0005-licence-undecided.md) | Licence remains undecided | Open — deliberately |
 | [0006](0006-gate-close-and-durability.md) | Close the gate, and keep it open across restarts | Accepted — measured (#49, #50) |
 | [0007](0007-identity-is-the-socket.md) | Identity is the socket, not a header a caller can write | Accepted — implemented (#54) |
+| [0008](0008-mining-stratum-ehash.md) | Opt-in mining tariff and ehash settlement (shared contract with Go) | Accepted |
 
 ## Writing one
 

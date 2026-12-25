@@ -2710,6 +2710,7 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "num-bigint",
  "rand 0.8.7",
  "reqwest",
  "rusqlite",

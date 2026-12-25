@@ -45,6 +45,131 @@ pub struct Config {
     /// overwriting the identity headers — then the header is trusted by contract.
     #[serde(default = "default_identity_from_socket")]
     pub identity_from_socket: bool,
+    /// Opt-in proof-of-work tariff / ehash settlement layer. Disabled by
+    /// default; the JSON shape mirrors the Go `mining` section exactly so a
+    /// site can switch implementations without editing config.
+    #[serde(default)]
+    pub mining: MiningConfig,
+}
+
+// ── MiningConfig (shared contract with tollgate-module-basic-go) ─────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mining_backend")]
+    pub backend: String,
+    #[serde(default = "default_mining_listen_port")]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub upstream_pool: String,
+    #[serde(default)]
+    pub pool_worker: String,
+    #[serde(default)]
+    pub pool_password: String,
+    #[serde(default)]
+    pub stratum_v1: MiningStratumV1Config,
+    #[serde(default)]
+    pub stratum_v2: MiningStratumV2Config,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningStratumV1Config {
+    #[serde(default)]
+    pub credit_bytes_per_difficulty: u64,
+    #[serde(default)]
+    pub credit_millis_per_difficulty: u64,
+    #[serde(default = "default_min_share_difficulty")]
+    pub min_share_difficulty: f64,
+    #[serde(default)]
+    pub max_session_credit_bytes: u64,
+    #[serde(default)]
+    pub max_session_credit_millis: u64,
+    #[serde(default)]
+    pub allow_preauth_stratum: bool,
+    #[serde(default = "default_validate_shares")]
+    pub validate_shares: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningStratumV2Config {
+    #[serde(default)]
+    pub ehash_mint_url: String,
+    #[serde(default)]
+    pub mint_keyset_id: String,
+    #[serde(default = "default_mining_unit")]
+    pub unit: String,
+    #[serde(default)]
+    pub pool_noise_pubkey: String,
+    #[serde(default = "default_cdk_socket")]
+    pub cdk_socket: String,
+    #[serde(default = "default_sidecar_socket")]
+    pub sidecar_socket: String,
+}
+
+fn default_mining_backend() -> String {
+    "stratum_v1".to_string()
+}
+fn default_mining_listen_port() -> u16 {
+    3333
+}
+fn default_min_share_difficulty() -> f64 {
+    1.0
+}
+fn default_validate_shares() -> bool {
+    true
+}
+fn default_mining_unit() -> String {
+    "ehash".to_string()
+}
+fn default_cdk_socket() -> String {
+    "/var/run/cdk-walletd.sock".to_string()
+}
+fn default_sidecar_socket() -> String {
+    "/var/run/tollgate-sv2-sidecar.sock".to_string()
+}
+
+impl Default for MiningStratumV1Config {
+    fn default() -> Self {
+        MiningStratumV1Config {
+            credit_bytes_per_difficulty: 0,
+            credit_millis_per_difficulty: 0,
+            min_share_difficulty: default_min_share_difficulty(),
+            max_session_credit_bytes: 0,
+            max_session_credit_millis: 0,
+            allow_preauth_stratum: false,
+            validate_shares: true,
+        }
+    }
+}
+
+impl Default for MiningStratumV2Config {
+    fn default() -> Self {
+        MiningStratumV2Config {
+            ehash_mint_url: String::new(),
+            mint_keyset_id: String::new(),
+            unit: default_mining_unit(),
+            pool_noise_pubkey: String::new(),
+            cdk_socket: default_cdk_socket(),
+            sidecar_socket: default_sidecar_socket(),
+        }
+    }
+}
+
+impl Default for MiningConfig {
+    fn default() -> Self {
+        MiningConfig {
+            enabled: false,
+            backend: default_mining_backend(),
+            listen_port: default_mining_listen_port(),
+            upstream_pool: String::new(),
+            pool_worker: String::new(),
+            pool_password: String::new(),
+            stratum_v1: MiningStratumV1Config::default(),
+            stratum_v2: MiningStratumV2Config::default(),
+        }
+    }
 }
 
 fn default_identity_from_socket() -> bool {
@@ -104,6 +229,7 @@ impl Config {
             upstream_session_manager: UpstreamSessionManagerConfig::default(),
             upstream_wifi: UpstreamWifiConfig::default(),
             identity_from_socket: true,
+            mining: MiningConfig::default(),
         }
     }
 

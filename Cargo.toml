@@ -53,6 +53,7 @@ rand = "0.8"
 # Hex / hashing for Nostr event IDs
 hex = "0.4"
 sha2 = "0.10"
+num-bigint = "0.4"
 
 # Error derive macro
 thiserror = "1"
