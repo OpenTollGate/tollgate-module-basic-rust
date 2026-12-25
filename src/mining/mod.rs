@@ -12,6 +12,7 @@
 //!
 //! Mining is disabled by default and independent of the base TollGate path.
 
+pub mod ehash;
 pub mod stratum_v1;
 pub mod stratum_v2;
 
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::schema::MiningConfig;
 
+pub use ehash::{EhashIssuer, EhashKeyset, EhashWallet, NativeEhashEngine};
 pub use stratum_v1::StratumV1Backend;
 pub use stratum_v2::StratumV2Backend;
 
@@ -247,15 +249,23 @@ pub fn validate_config(cfg: &MiningConfig) -> Result<(), String> {
     }
     match cfg.backend.as_str() {
         BACKEND_STRATUM_V1 => {
-            let (host, port) = cfg
-                .upstream_pool
-                .rsplit_once(':')
-                .ok_or_else(|| "stratum_v1 requires upstream_pool as host:port".to_string())?;
-            if host.is_empty() || port.parse::<u16>().is_err() {
-                return Err("stratum_v1 requires upstream_pool as host:port".to_string());
+            if hashu_proxy::upstream::normalize_upstream(&cfg.upstream_pool).is_none() {
+                return Err("stratum_v1 requires upstream_pool as host:port, tls://, or sv2://host:port/<authority-key>".to_string());
             }
             if cfg.stratum_v1.min_share_difficulty < 0.0 {
                 return Err("min_share_difficulty must be >= 0".to_string());
+            }
+            if cfg.stratum_v2.sidecar_socket == "native" {
+                if !(cfg.stratum_v2.ehash_mint_url.starts_with("https://")
+                    || cfg.stratum_v2.ehash_mint_url.starts_with("http://"))
+                {
+                    return Err(
+                        "native in-process ehash requires ehash_mint_url (http/https)".to_string(),
+                    );
+                }
+                if cfg.stratum_v2.unit.trim().is_empty() {
+                    return Err("native in-process ehash requires a non-empty unit".to_string());
+                }
             }
         }
         BACKEND_STRATUM_V2 => {

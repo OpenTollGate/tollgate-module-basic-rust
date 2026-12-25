@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::ehash::NativeEhashEngine;
 use super::{normalize_config, resolve_mac, AtomicStats, Ledger, MiningConfig, MiningDeps};
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,11 @@ struct Shared {
     deps: MiningDeps,
     ledger: Arc<Ledger>,
     stats: Arc<AtomicStats>,
+    /// Optional native in-process Cashu BDHKE ehash engine. Enabled when the
+    /// config selects the native sidecar socket (`stratum_v2.sidecar_socket:
+    /// "native"`): accepted shares then mint ehash tokens in-process instead
+    /// of calling an external sidecar.
+    native_ehash: Option<Arc<NativeEhashEngine>>,
 }
 
 pub struct StratumV1Backend {
@@ -68,11 +74,26 @@ impl StratumV1Backend {
             .map_err(|e| format!("mining stratum_v1 local_addr: {e}"))?;
         let ledger = Arc::new(Ledger::new(&cfg, deps.credit_sink.clone()));
         let stats = Arc::new(AtomicStats::default());
+        let native_ehash = if cfg.stratum_v2.sidecar_socket == "native" {
+            let keyset_id = if cfg.stratum_v2.mint_keyset_id.trim().is_empty() {
+                "00abcdefabcdef01"
+            } else {
+                cfg.stratum_v2.mint_keyset_id.trim()
+            };
+            Some(Arc::new(NativeEhashEngine::new(
+                &cfg.stratum_v2.ehash_mint_url,
+                &cfg.stratum_v2.unit,
+                keyset_id,
+            )?))
+        } else {
+            None
+        };
         let shared = Arc::new(Shared {
             cfg,
             deps,
             ledger,
             stats,
+            native_ehash,
         });
         let stop = Arc::new(Notify::new());
         let accept_shared = shared.clone();
@@ -125,7 +146,22 @@ async fn handle_conn(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     shared.stats.connections.fetch_add(1, Ordering::Relaxed);
     let ip = peer.ip().to_string();
     let mac = resolve_mac(&shared.deps.resolver, "", &ip);
-    let upstream = match TcpStream::connect(&shared.cfg.upstream_pool).await {
+    // Upstream can be plain Stratum V1 TCP, TLS, or a native Stratum V2 pool
+    // URL (`sv2://host:port/<authority-key>` / `stratum2+tcp://...`). The
+    // latter is translated to SV1 lines by the SRI Noise/SV2 transport in
+    // hashu-proxy, so downstream miners still speak plain SV1 to this proxy.
+    let normalized_upstream =
+        match hashu_proxy::upstream::normalize_upstream(&shared.cfg.upstream_pool) {
+            Some(u) => u,
+            None => {
+                eprintln!(
+                    "mining stratum_v1: unsupported upstream pool {:?}",
+                    shared.cfg.upstream_pool
+                );
+                return;
+            }
+        };
+    let upstream = match hashu_proxy::upstream::dial(&normalized_upstream).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
@@ -136,7 +172,7 @@ async fn handle_conn(client: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         }
     };
     let (client_read, mut client_write) = client.into_split();
-    let (upstream_read, mut upstream_write) = upstream.into_split();
+    let (upstream_read, mut upstream_write) = tokio::io::split(upstream);
     let session = Arc::new(Mutex::new(SessionState {
         difficulty: 1.0,
         ..Default::default()
@@ -368,6 +404,27 @@ fn note_server_message(
     };
     if mac.is_empty() {
         return;
+    }
+    // Native in-process ehash minting: a valid accepted share mints one-unit
+    // ehash proofs/token through the BDHKE engine and forwards the serialised
+    // token to the optional sink. This path never needs a sidecar process.
+    if let Some(engine) = &shared.native_ehash {
+        let count = if pending.difficulty >= 1.0 {
+            pending.difficulty.floor() as u64
+        } else {
+            1
+        };
+        match engine.mint_for_work(count.max(1)) {
+            Ok(minted) => {
+                shared.stats.ehash_tokens.fetch_add(1, Ordering::Relaxed);
+                if let Some(sink) = &shared.deps.token_sink {
+                    if let Err(e) = sink.on_token(&mac, &minted.token, engine.unit()) {
+                        eprintln!("mining stratum_v1 token sink: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("mining stratum_v1 native ehash mint: {e}"),
+        }
     }
     match shared.ledger.apply(&mac, pending.difficulty) {
         Ok((bytes, millis, true)) => {

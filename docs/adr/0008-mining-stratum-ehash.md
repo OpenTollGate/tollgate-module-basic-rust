@@ -51,13 +51,30 @@ logged; site secrets stay in the trust root / OpenBao.
   (`validate_shares`), rejects duplicate/unknown/low-difficulty submits, and
   credits pool-accepted shares as local bytes/milliseconds through the same
   `SessionManager::grant_additive` + `metering::open_gate` path paid sessions
-  use. No mint, no bearer token, no custom unit.
-- `stratum_v2` (`src/mining/stratum_v2.rs`): sidecar bridge over AF_UNIX using
-  the Go sidecar protocol v1 (one config line without secrets, then
-  newline-delimited `share` events). The sidecar owns Noise/SV2 and ehash
-  minting into the CDK wallet; successful ehash tokens are observed through an
-  optional `TokenSink`. Native in-process SV2/Cashu BDHKE minting can be added
-  behind this same seam without changing the config contract.
+  use. Upstream can be plain TCP, TLS, or a **native Stratum V2 pool**
+  (`stratum2+tcp://host:port/<authority-key>` / `sv2://...`): the upstream leg
+  uses the SRI Noise/SV2 transport (`hashu-proxy`'s translator), so downstream
+  miners still speak SV1 to the router while the router's upstream connection
+  is native SV2 (Noise NX + SetupConnection + extended mining channel +
+  SubmitSharesExtended). No mint is required for this path; ehash is optional.
+- **Native in-process Cashu BDHKE ehash engine** (`src/mining/ehash.rs`):
+  `EhashKeyset`/`EhashIssuer`/`EhashWallet`/`NativeEhashEngine` use the Cashu
+  BDHKE primitives (`cashu::dhke::{blind_message, sign_message,
+  unblind_message, verify_message}`) to sign blinded messages, unblind promises
+  into standard Cashu proofs, serialise a Cashu V4 token in the configured
+  custom unit (for example `ehash` or an epoch unit), parse/inspect the token,
+  and verify/burn proofs on redemption (with replay and double-spend refusal).
+  Selecting `stratum_v2.sidecar_socket: "native"` while running the SV1 proxy
+  mints these tokens in-process for each accepted share and forwards the token
+  to `TokenSink`; no sidecar process or network round trip is needed. The
+  in-process issuer is a self-contained ehash minter; a multi-router site can
+  point the wallet at an external ehash mint's keyset public key, and any
+  pool-specific ehash extension messages remain an adapter boundary rather than
+  being hardcoded here.
+- `stratum_v2` sidecar bridge (`src/mining/stratum_v2.rs`): kept for the Go
+  interoperability contract — AF_UNIX protocol v1 (one config line without
+  secrets, then newline-delimited `share` events). External SV2/ehash pools
+  that emit sidecar events can be consumed without a Rust-native transport.
 
 `CreditSink` / `TokenSink` are traits; `main()` bridges credits through a
 channel to the durable session manager and opens the gate, so disabled mining

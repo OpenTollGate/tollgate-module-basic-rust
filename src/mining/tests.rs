@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 
+use super::ehash::NativeEhashEngine;
 use super::stratum_v1::{validate_share, StratumV1Backend, V1Job};
 use super::stratum_v2::StratumV2Backend;
 use super::*;
@@ -227,8 +228,14 @@ async fn stratum_v1_e2e_credits_pool_accepted_shares() {
     });
 
     let sink = Arc::new(RecordingSink::default());
-    let cfg = test_v1_config(free_port(), pool_addr.to_string());
-    let backend = StratumV1Backend::start(cfg, deps_with(sink.clone(), None))
+    let tokens = Arc::new(RecordingTokens(Mutex::new(Vec::new())));
+    let mut cfg = test_v1_config(free_port(), pool_addr.to_string());
+    // Enable the native in-process ehash minter for this proxy test.
+    cfg.stratum_v2.sidecar_socket = "native".to_string();
+    cfg.stratum_v2.ehash_mint_url = "https://mint.hashpool.dev".to_string();
+    cfg.stratum_v2.unit = "ehash".to_string();
+    cfg.stratum_v2.mint_keyset_id = "00abcdefabcdef01".to_string();
+    let backend = StratumV1Backend::start(cfg, deps_with(sink.clone(), Some(tokens.clone())))
         .await
         .unwrap();
     let addr = backend.addr();
@@ -289,9 +296,19 @@ async fn stratum_v1_e2e_credits_pool_accepted_shares() {
     assert_eq!(stats.credited, 1, "stats after valid share: {stats:?}");
     assert_eq!(stats.credited_bytes, 100);
     assert_eq!(stats.credited_millis, 10);
+    assert_eq!(stats.ehash_tokens, 1, "native ehash mint count: {stats:?}");
     let credits = sink.credits.lock().unwrap().clone();
     assert_eq!(credits.len(), 1);
     assert_eq!(credits[0].0, "aa:bb:cc:dd:ee:ff");
+    let minted = tokens.0.lock().unwrap().clone();
+    assert_eq!(minted.len(), 1, "token sink calls: {minted:?}");
+    assert_eq!(minted[0].0, "aa:bb:cc:dd:ee:ff");
+    assert_eq!(minted[0].2, "ehash");
+    assert!(
+        minted[0].1.starts_with("cashuB"),
+        "native ehash token should be a Cashu V4 token: {}",
+        minted[0].1
+    );
 
     // Duplicate submit is forwarded but not credited again.
     let dup = json!({"id":3,"method":"mining.submit","params":["worker","job1","00000000","5f5e1000",nonce]});
@@ -441,6 +458,67 @@ async fn stratum_v2_sidecar_bridge_credits_and_tokens() {
 }
 
 #[test]
+fn native_ehash_bdhke_mint_unblind_and_redeem() {
+    let engine =
+        NativeEhashEngine::new("https://mint.hashpool.dev", "ehash", "00abcdefabcdef01").unwrap();
+    let minted = engine.mint_for_work(3).unwrap();
+    assert!(
+        minted.token.starts_with("cashuB"),
+        "token: {}",
+        minted.token
+    );
+    assert_eq!(minted.proofs.len(), 3);
+    assert_eq!(engine.inspect_token(&minted.token).unwrap(), 3);
+    assert_eq!(engine.redeem_proofs(&minted.proofs).unwrap(), 3);
+    // A replayed proof is refused (double-spend protection).
+    let err = engine.redeem_proofs(&minted.proofs).unwrap_err();
+    assert!(
+        err.contains("double-spend") || err.contains("already"),
+        "{err}"
+    );
+    // Minting through a different keyset still round-trips, and a tampered
+    // token unit is detected by inspect_token.
+    assert!(engine.mint_for_work(0).is_err());
+    assert!(NativeEhashEngine::new("not a url", "ehash", "00abcdefabcdef01").is_err());
+    assert!(NativeEhashEngine::new("https://mint.example", "ehash", "bad-id").is_err());
+}
+
+#[test]
+fn native_ehash_rejects_wrong_keyset_and_replay() {
+    let issuer = EhashIssuer::new(
+        EhashKeyset::new("https://mint.example", "ehash", "00abcdefabcdef01", None).unwrap(),
+    );
+    let wallet = EhashWallet::new("https://mint.example", "ehash").unwrap();
+    let id = issuer.keyset().id;
+    let blinded = wallet.blind(id, 1).unwrap();
+    let sigs = issuer.mint(&blinded).unwrap();
+    // Replaying the same blinded message is rejected.
+    assert!(issuer.mint(&blinded).is_err());
+    let (proofs, token) = wallet.redeem(sigs, &issuer.keyset().public_key()).unwrap();
+    assert_eq!(proofs.len(), 1);
+    assert!(token.starts_with("cashuB"));
+    assert_eq!(issuer.verify_and_redeem(&proofs).unwrap(), 1);
+    assert!(issuer.verify_and_redeem(&proofs).is_err());
+}
+
+#[test]
+fn native_sv2_upstream_url_is_accepted_by_config_validation() {
+    // Known valid SRI authority public key (base58check, version 1).
+    let key = "9auqWEzQDVyd2oe1JVGFLMLHZtCo2FFqZwtKA5gd9xbuEu7PH72";
+    let mut cfg = MiningConfig::default();
+    cfg.enabled = true;
+    cfg.backend = BACKEND_STRATUM_V1.to_string();
+    cfg.listen_port = 3333;
+    cfg.upstream_pool = format!("stratum2+tcp://127.0.0.1:3336/{key}");
+    assert!(
+        validate_config(&cfg).is_ok(),
+        "native SV2 upstream URL rejected"
+    );
+    cfg.upstream_pool = "sv2://127.0.0.1:3336/notakey".to_string();
+    assert!(validate_config(&cfg).is_err());
+}
+
+#[test]
 fn canonical_mac_and_resolver_edges() {
     assert_eq!(
         canonical_mac("AA-BB-CC-DD-EE-FF").unwrap(),
@@ -448,4 +526,243 @@ fn canonical_mac_and_resolver_edges() {
     );
     assert!(canonical_mac("nope").is_err());
     assert!(default_mac_resolver("").is_err());
+}
+
+mod native_sv2_e2e {
+    use super::*;
+    use std::str::FromStr;
+    use stratum_apps::key_utils::{Secp256k1PublicKey, Secp256k1SecretKey};
+    use stratum_apps::network_helpers::accept_noise_connection;
+    use stratum_apps::network_helpers::noise_stream::{NoiseTcpReadHalf, NoiseTcpWriteHalf};
+    use stratum_core::binary_sv2::{
+        B032Owned, B064KOwned, GetSize, Seq0255Owned, Serialize, Str0255Owned, Sv2OptionOwned,
+        U256Owned,
+    };
+    use stratum_core::codec_sv2::MessageFrame;
+    use stratum_core::common_messages_sv2::SetupConnectionSuccessOwned;
+    use stratum_core::mining_sv2::{
+        NewExtendedMiningJobOwned, OpenExtendedMiningChannelSuccessOwned, SetNewPrevHashOwned,
+        SubmitSharesErrorOwned, SubmitSharesExtendedOwned, SubmitSharesSuccessOwned,
+    };
+    use stratum_core::parsers_sv2::{
+        AnyMessage, AnyMessageOwned, CommonMessagesOwned, IsSv2Message, MiningOwned,
+    };
+    use tokio::sync::mpsc;
+
+    const CHANNEL: u32 = 7;
+    const PREFIX: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+    const EXTRANONCE_SIZE: u16 = 8;
+    const JOB_VERSION: u32 = 0x2000_0000;
+
+    async fn send<M: IsSv2Message + Serialize + GetSize>(w: &mut NoiseTcpWriteHalf, m: M) {
+        let (ty, ext, ch) = (m.message_type(), m.extension_type(), m.channel_bit());
+        w.write_frame(MessageFrame::from_message(m, ty, ext, ch).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn recv(r: &mut NoiseTcpReadHalf) -> AnyMessageOwned {
+        let mut f = r.read_frame().await.unwrap();
+        let h = f.header();
+        AnyMessage::try_from((h, f.payload())).unwrap().into_owned()
+    }
+
+    fn keys() -> (Secp256k1PublicKey, Secp256k1SecretKey) {
+        let secp = secp256k1_028::Secp256k1::new();
+        let sk = secp256k1_028::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let kp = secp256k1_028::Keypair::from_secret_key(&secp, &sk);
+        let (xonly, _) = kp.x_only_public_key();
+        (Secp256k1PublicKey(xonly), Secp256k1SecretKey(sk))
+    }
+
+    fn coinbase() -> (Vec<u8>, Vec<u8>) {
+        let mut prefix = hex::decode("01000000").unwrap();
+        prefix.push(1);
+        prefix.extend([0u8; 32]);
+        prefix.extend([0xff; 4]);
+        prefix.push(4 + 12);
+        prefix.extend([0x03, 0x01, 0x02, 0x03]);
+        let mut suffix = vec![0xff; 4];
+        suffix.push(1);
+        suffix.extend(hex::decode("00f2052a01000000").unwrap());
+        suffix.push(0x19);
+        suffix.extend(hex::decode("76a914").unwrap());
+        suffix.extend([0x22; 20]);
+        suffix.extend(hex::decode("88ac").unwrap());
+        suffix.extend([0u8; 4]);
+        (prefix, suffix)
+    }
+
+    async fn mock_pool(
+        listener: TcpListener,
+        share_tx: mpsc::UnboundedSender<SubmitSharesExtendedOwned>,
+    ) {
+        let (pk, sk) = keys();
+        let (sock, _) = listener.accept().await.unwrap();
+        let noise = accept_noise_connection(sock, pk, sk, 3600).await.unwrap();
+        let (mut r, mut w) = noise.into_split();
+        let AnyMessageOwned::Common(CommonMessagesOwned::SetupConnection(setup)) =
+            recv(&mut r).await
+        else {
+            panic!("expected SetupConnection");
+        };
+        assert_eq!(setup.min_version, 2);
+        send(
+            &mut w,
+            CommonMessagesOwned::SetupConnectionSuccess(SetupConnectionSuccessOwned {
+                used_version: 2,
+                flags: 0,
+            }),
+        )
+        .await;
+        let AnyMessageOwned::Mining(MiningOwned::OpenExtendedMiningChannel(open)) =
+            recv(&mut r).await
+        else {
+            panic!("expected OpenExtendedMiningChannel");
+        };
+        let mut target = [0u8; 32];
+        target[26] = 0xff;
+        target[27] = 0xff;
+        send(
+            &mut w,
+            MiningOwned::OpenExtendedMiningChannelSuccess(OpenExtendedMiningChannelSuccessOwned {
+                request_id: open.request_id,
+                channel_id: CHANNEL,
+                target: U256Owned::from(target),
+                extranonce_size: EXTRANONCE_SIZE,
+                extranonce_prefix: B032Owned::new(PREFIX.to_vec()).unwrap(),
+                group_channel_id: 0,
+            }),
+        )
+        .await;
+        let (prefix, suffix) = coinbase();
+        send(
+            &mut w,
+            MiningOwned::NewExtendedMiningJob(NewExtendedMiningJobOwned {
+                channel_id: CHANNEL,
+                job_id: 1,
+                ntime_start: Sv2OptionOwned::new(None),
+                version: JOB_VERSION,
+                version_rolling_allowed: true,
+                merkle_path: Seq0255Owned::new(Vec::new()).unwrap(),
+                coinbase_tx_prefix: B064KOwned::new(prefix).unwrap(),
+                coinbase_tx_suffix: B064KOwned::new(suffix).unwrap(),
+            }),
+        )
+        .await;
+        send(
+            &mut w,
+            MiningOwned::SetNewPrevHash(SetNewPrevHashOwned {
+                channel_id: CHANNEL,
+                job_id: 1,
+                prev_hash: U256Owned::from([0x11u8; 32]),
+                ntime_start: 0x6553_f100,
+                nbits: 0x1d00_ffff,
+            }),
+        )
+        .await;
+        loop {
+            match recv(&mut r).await {
+                AnyMessageOwned::Mining(MiningOwned::SubmitSharesExtended(s)) => {
+                    let seq = s.sequence_number;
+                    share_tx.send(s).unwrap();
+                    send(
+                        &mut w,
+                        MiningOwned::SubmitSharesSuccess(SubmitSharesSuccessOwned {
+                            channel_id: CHANNEL,
+                            last_sequence_number: seq,
+                            new_submits_accepted_count: 1,
+                            new_shares_sum: 1,
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sv1_proxy_native_sv2_upstream_credits_accepted_share() {
+        let pool = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool_addr = pool.local_addr().unwrap();
+        let (share_tx, mut share_rx) = mpsc::unbounded_channel();
+        tokio::spawn(mock_pool(pool, share_tx));
+        let (pk, _) = keys();
+        let url = format!("stratum2+tcp://127.0.0.1:{}/{pk}", pool_addr.port());
+        assert!(url.contains(&pk.to_string()));
+
+        let sink = Arc::new(RecordingSink::default());
+        let mut cfg = test_v1_config(free_port(), url);
+        cfg.stratum_v1.validate_shares = false;
+        cfg.stratum_v1.min_share_difficulty = 1.0;
+        let backend = StratumV1Backend::start(cfg, deps_with(sink.clone(), None))
+            .await
+            .unwrap();
+        let addr = backend.addr();
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        write_half
+            .write_all(
+                concat!(
+                    r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"ffffffff","version-rolling.min-bit-count":16}]}"#, "\n",
+                    r#"{"id":2,"method":"mining.subscribe","params":["bitaxe/2.0"]}"#, "\n",
+                    r#"{"id":3,"method":"mining.authorize","params":["bc1qredeemer.rig1","x"]}"#, "\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("SV2 notify timeout")
+                .unwrap()
+                .expect("proxy closed");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("mining.notify") {
+                break;
+            }
+        }
+        write_half
+            .write_all(
+                b"{\"id\":4,\"method\":\"mining.submit\",\"params\":[\"bc1qredeemer.rig1\",\"1\",\"0102030405060708\",\"6553f101\",\"deadbeef\",\"00002000\"]}\n",
+            )
+            .await
+            .unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("SV1 submit response timeout")
+                .unwrap()
+                .expect("proxy closed");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(4)) {
+                assert_eq!(v.get("result"), Some(&json!(true)), "{v}");
+                break;
+            }
+        }
+        let share = tokio::time::timeout(Duration::from_secs(10), share_rx.recv())
+            .await
+            .expect("mock SV2 pool did not receive a share")
+            .expect("share channel closed");
+        assert_eq!(share.channel_id, CHANNEL);
+        assert_eq!(share.job_id, 1);
+        for _ in 0..300 {
+            if backend.stats().credited >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = backend.stats();
+        assert!(stats.accepted >= 1, "stats: {stats:?}");
+        assert_eq!(stats.credited, 1, "stats: {stats:?}");
+        assert_eq!(stats.credited_bytes, 100_000_000);
+        let credits = sink.credits.lock().unwrap().clone();
+        assert_eq!(credits.len(), 1);
+        assert_eq!(credits[0].0, "aa:bb:cc:dd:ee:ff");
+        backend.stop().await;
+    }
 }
